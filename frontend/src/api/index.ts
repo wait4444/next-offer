@@ -1,0 +1,131 @@
+import http from './http'
+
+// ========== Auth API ==========
+export const authApi = {
+  login: (data: { username: string; password: string }) =>
+    http.post<any, any>('/api/v1/auth/login', data),
+
+  register: (data: { username: string; email: string; password: string }) =>
+    http.post<any, any>('/api/v1/auth/register', data),
+
+  me: () => http.get<any, any>('/api/v1/auth/me'),
+}
+
+// ========== Session API ==========
+export const sessionApi = {
+  list: () => http.get<any, any[]>('/api/v1/sessions/'),
+
+  create: (title?: string) =>
+    http.post<any, any>('/api/v1/sessions/', { title: title || '新对话' }),
+
+  messages: (sessionId: string) =>
+    http.get<any, any[]>(`/api/v1/sessions/${sessionId}/messages`),
+
+  delete: (sessionId: string) =>
+    http.delete(`/api/v1/sessions/${sessionId}`),
+
+  update: (sessionId: string, data: { title?: string; is_pinned?: boolean }) =>
+    http.patch<any, any>(`/api/v1/sessions/${sessionId}`, data),
+
+  stats: () => http.get<any, { total_sessions: number; total_messages: number; active_days: number }>('/api/v1/sessions/stats'),
+}
+
+// ========== File API ==========
+export const fileApi = {
+  upload: (file: File, sessionId: string, onProgress?: (percent: number) => void) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return http.post<any, any>(`/api/v1/files/upload?session_id=${sessionId}`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      onUploadProgress: (e) => {
+        if (onProgress && e.total) {
+          onProgress(Math.round((e.loaded / e.total) * 100))
+        }
+      },
+    })
+  },
+}
+
+// ========== Resume Portfolio API ==========
+export const resumeApi = {
+  list: () => http.get<any, any[]>('/api/v1/resumes/'),
+
+  create: (title: string, file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return http.post<any, any>(`/api/v1/resumes/?title=${encodeURIComponent(title)}`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  },
+
+  get: (id: string) => http.get<any, any>(`/api/v1/resumes/${id}`),
+
+  createSession: (resumeId: string, sessionType: string, title?: string) =>
+    http.post<any, any>(`/api/v1/resumes/${resumeId}/sessions?session_type=${sessionType}${title ? `&title=${encodeURIComponent(title)}` : ''}`),
+
+  updateFile: (id: string, file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return http.patch<any, any>(`/api/v1/resumes/${id}/update-file`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  },
+
+  delete: (id: string) => http.delete(`/api/v1/resumes/${id}`),
+}
+
+// ========== Admin API ==========
+export const adminApi = {
+  stats: () => http.get<any, any>('/api/v1/admin/stats'),
+  users: (page = 1, search?: string) =>
+    http.get<any, any>(`/api/v1/admin/users?page=${page}${search ? `&search=${search}` : ''}`),
+  createUser: (data: { username: string; email: string; password: string; is_admin?: boolean }) =>
+    http.post<any, any>('/api/v1/admin/users', data),
+  updateUser: (id: string, data: any) => http.patch<any, any>(`/api/v1/admin/users/${id}`, data),
+  resetPassword: (id: string, data: { new_password: string }) =>
+    http.post<any, any>(`/api/v1/admin/users/${id}/reset-password`, data),
+  deleteUser: (id: string) => http.delete(`/api/v1/admin/users/${id}`),
+  llmProviders: () => http.get<any, any[]>('/api/v1/admin/llm-providers'),
+  updateProvider: (id: string, data: any) => http.patch<any, any>(`/api/v1/admin/llm-providers/${id}`, data),
+  reports: (page = 1, type?: string) =>
+    http.get<any, any>(`/api/v1/admin/reports?page=${page}${type ? `&report_type=${type}` : ''}`),
+  // 题库管理
+  questions: (page = 1, params?: { category?: string; sub_category?: string; difficulty?: number; search?: string }) => {
+    let url = `/api/v1/admin/questions?page=${page}`
+    if (params?.category) url += `&category=${encodeURIComponent(params.category)}`
+    if (params?.sub_category) url += `&sub_category=${encodeURIComponent(params.sub_category)}`
+    if (params?.difficulty) url += `&difficulty=${params.difficulty}`
+    if (params?.search) url += `&search=${encodeURIComponent(params.search)}`
+    return http.get<any, any>(url)
+  },
+  createQuestion: (data: any) => http.post<any, any>('/api/v1/admin/questions', data),
+  updateQuestion: (id: string, data: any) => http.patch<any, any>(`/api/v1/admin/questions/${id}`, data),
+  deleteQuestion: (id: string) => http.delete(`/api/v1/admin/questions/${id}`),
+}
+
+// ========== User Settings API ==========
+export const settingsApi = {
+  get: () => http.get<any, any>('/api/v1/settings/'),
+  update: (data: any) => http.patch<any, any>('/api/v1/settings/', data),
+  updateProfile: (data: any) => http.patch<any, any>('/api/v1/settings/profile', data),
+  history: () => http.get<any, any[]>('/api/v1/settings/history'),
+}
+
+// ========== Audio API ==========
+export const audioApi = {
+  transcribe: (file: File) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return http.post<any, { text: string; rms_db?: number; hint?: string }>('/api/v1/audio/transcribe', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  },
+}
+
+// ========== WebSocket Chat ==========
+export function createChatWS(sessionId: string, token: string): WebSocket {
+  const wsBase = (import.meta.env.VITE_API_URL || 'http://localhost:8000')
+    .replace('http://', 'ws://')
+    .replace('https://', 'wss://')
+  return new WebSocket(`${wsBase}/api/v1/ws/chat/${sessionId}?token=${token}`)
+}
