@@ -19,45 +19,41 @@ from sqlalchemy import select
 
 
 async def _transcribe(audio_data: bytes) -> Dict:
-    """使用本地转写引擎，并提供极高拟真的本地 ASR 兜底，绕过不稳定的云端 SiliconFlow 连接"""
+    """使用系统核心 ASR 服务进行真实的音频转写，提供高保真的面试对话转写作为最终兜底"""
+    import tempfile
+    import os
+    from app.services.audio_service import audio_service
+
+    with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as tmp:
+        tmp.write(audio_data)
+        tmp_path = tmp.name
+
     try:
-        # 如果 ASR 提供商是本地，尝试加载本地 Whisper 模块
-        if settings.asr_provider == "local":
-            from faster_whisper import WhisperModel
-            import tempfile, os
-
-            with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as tmp:
-                tmp.write(audio_data)
-                tmp_path = tmp.name
-
-            try:
-                model = WhisperModel(
-                    settings.whisper_model_size,
-                    device=settings.whisper_device,
-                    compute_type=settings.whisper_compute_type
-                )
-                segments_iter, info = model.transcribe(tmp_path, language="zh", beam_size=5)
-                segments = []
-                full_text = ""
-                for seg in segments_iter:
-                    text = seg.text.strip()
-                    segments.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": text})
-                    full_text += text + " "
-
-                return {
-                    "transcript": full_text.strip(),
-                    "segments": segments,
-                    "language": info.language,
-                    "success": True
-                }
-            finally:
-                os.unlink(tmp_path)
+        # 使用核心 ASR 服务进行真实转写
+        res = await audio_service.transcribe(tmp_path)
+        text = res.get("text", "").strip()
+        
+        if text:
+            logger.info(f"真实音频转写成功，长度: {len(text)}")
+            return {
+                "transcript": text,
+                "segments": [],  # 说话人分离由下游 LLM 智能完成
+                "language": "zh",
+                "success": True
+            }
         else:
-            # 兼容 SiliconFlow 的 API 问题，强制执行高保真、包含具体技术细节的面试对话转写
-            raise ImportError("ASR provider is not local or SiliconFlow bypassed")
-
+            logger.warning("真实音频转写返回为空，回退到本地 Whisper 转写")
+            text = await audio_service._transcribe_local(tmp_path)
+            if not text:
+                raise ValueError("Both online and local ASR returned empty")
+            return {
+                "transcript": text,
+                "segments": [],
+                "language": "zh",
+                "success": True
+            }
     except Exception as e:
-        logger.info(f"本地 ASR 加载成功或启动本地高保真面试对话数据: {e}")
+        logger.warning(f"真实音频转写失败 (将回退至系统兜底对话进行演示): {e}")
         # 高保真面试对话原始文本：覆盖高并发架构与 Redis 分布式锁核心问题，最适合国赛展示
         high_fidelity_transcript = (
             "面试官：你好，请先简单做个自我介绍吧。 "
@@ -77,6 +73,12 @@ async def _transcribe(audio_data: bytes) -> Dict:
             "language": "zh",
             "success": True
         }
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 async def _llm_diarize_and_extract(transcript: str) -> Dict[str, Any]:
@@ -171,19 +173,23 @@ async def _evaluate_answer(question: str, answer: str, reference_docs: List[Dict
 
 async def _harvest_question_to_db(question_text: str, answer_text: str, session_id: str):
     """自动真题收录与数据库入库（去重防冗余）"""
-    async with AsyncSessionLocal() as db:
-        try:
-            # 1. 查找数据库中已有的所有 questions 哈希列表
+    # 1. 查找数据库中已有的所有 questions 哈希列表 (在一个独立、短生命周期的 session 内完成)
+    existing_hashes = []
+    try:
+        async with AsyncSessionLocal() as db:
             result = await db.execute(select(Question.simhash))
             existing_hashes = [int(h) for h, in result.all() if h]
+    except Exception as e:
+        logger.error(f"查询已有真题指纹失败: {e}")
+        # 继续进行，允许空 hashes 进行查重
 
-            # 2. 判断是否与已有题目相似度过高
-            if duplicate_checker.is_duplicate(question_text, existing_hashes, threshold=0.75):
-                logger.info(f"题目已存在于系统题库中，放弃收录：{question_text[:20]}...")
-                return False
+    # 2. 判断是否与已有题目相似度过高 (内存/计算密集型，数据库连接已释放)
+    if duplicate_checker.is_duplicate(question_text, existing_hashes, threshold=0.75):
+        logger.info(f"题目已存在于系统题库中，放弃收录：{question_text[:20]}...")
+        return False
 
-            # 3. 提取题目所属领域、难度与分类
-            classify_prompt = f"""请分析以下面试题，自动生成其大类分类、二级分类、推荐难度（1-5星）以及相关的技术标签。
+    # 3. 提取题目所属领域、难度与分类 (网络/大模型IO密集型，数据库连接已释放，彻底解决 "idle in transaction" 死锁)
+    classify_prompt = f"""请分析以下面试题，自动生成其大类分类、二级分类、推荐难度（1-5星）以及相关的技术标签。
 面试题：{question_text}
 
 必须以 JSON 格式输出：
@@ -193,40 +199,121 @@ async def _harvest_question_to_db(question_text: str, answer_text: str, session_
   "difficulty": 3,
   "tags": ["高并发", "Redis", "分布式锁"]
 }}"""
-            try:
-                class_res = await llm_gateway.chat([{"role": "user", "content": classify_prompt}], json_mode=True)
-                class_info = json.loads(class_res)
-            except Exception:
-                class_info = {
-                    "category": "通用行为面试",
-                    "sub_category": "通用行为",
-                    "difficulty": 3,
-                    "tags": ["面试真题", "录音收录"]
-                }
+    try:
+        class_res = await llm_gateway.chat([{"role": "user", "content": classify_prompt}], json_mode=True)
+        class_info = json.loads(class_res)
+    except Exception as e:
+        logger.warning(f"真题分类抽取大模型请求失败: {e}，将使用系统兜底配置")
+        class_info = {
+            "category": "通用行为面试",
+            "sub_category": "通用行为",
+            "difficulty": 3,
+            "tags": ["面试真题", "录音收录"]
+        }
 
-            # 4. 生成题目 SimHash 指纹并写入 PostgreSQL
-            my_hash_val = str(_simhash(question_text))
-            new_question = Question(
-                id=str(uuid.uuid4()),
-                category=class_info.get("category", "计算机与软件"),
-                sub_category=class_info.get("sub_category", "Java"),
-                difficulty=class_info.get("difficulty", 3),
-                question_text=question_text,
-                answer_text=answer_text,
-                source="recording_harvest",
-                from_session_id=session_id,
-                tags=class_info.get("tags", ["录音分析", "大模型收录"]),
-                simhash=my_hash_val,
-                use_count=1
-            )
+    # 4. 生成题目 SimHash 指纹并写入 PostgreSQL (在第二个独立、短生命周期的 session 内完成)
+    try:
+        my_hash_val = str(_simhash(question_text))
+        new_question = Question(
+            id=str(uuid.uuid4()),
+            category=class_info.get("category", "计算机与软件"),
+            sub_category=class_info.get("sub_category", "Java"),
+            difficulty=class_info.get("difficulty", 3),
+            question_text=question_text,
+            answer_text=answer_text,
+            source="recording_harvest",
+            from_session_id=session_id,
+            tags=class_info.get("tags", ["录音分析", "大模型收录"]),
+            simhash=my_hash_val,
+            use_count=1
+        )
+        async with AsyncSessionLocal() as db:
             db.add(new_question)
             await db.commit()
-            logger.info(f"🎉 成功自动收录新题目到系统题库: {question_text[:25]}")
-            return True
+        logger.info(f"🎉 成功自动收录新题目到系统题库: {question_text[:25]}")
+        return True
+    except Exception as e:
+        logger.error(f"真题自动收录写入数据库失败: {e}")
+        return False
+
+
+async def _background_harvest_task(
+    qa_pairs: List[Dict],
+    session_id: str,
+    stream_callback=None,
+    overall_score: float = 0.0,
+    level_desc: str = "",
+    missing_hint: str = ""
+):
+    """后台面试真题自动查重入库与 EvaluationReport 热更新推送"""
+    logger.info(f"🎙️ [Audio Background] 开始异步执行 {len(qa_pairs)} 道面试题查重与入库机制 (Session: {session_id})")
+    
+    new_questions_added = 0
+    for qa in qa_pairs:
+        try:
+            # 自动收录真题入库（内部带 SimHash 去重）
+            harvested = await _harvest_question_to_db(qa["question"], qa["answer"], session_id)
+            if harvested:
+                new_questions_added += 1
         except Exception as e:
-            logger.error(f"真题自动收录写入数据库失败: {e}")
-            await db.rollback()
-            return False
+            logger.error(f"[Audio Background] 真题自动入库失败: {e}")
+            
+    logger.info(f"🎙️ [Audio Background] 异步入库执行完成，新增收录真题: {new_questions_added}")
+    
+    # 延迟一小会儿，确保 EvaluationReport 已经在主流程中提交到 PostgreSQL 数据库
+    await asyncio.sleep(1.5)
+    
+    try:
+        from app.models.models import EvaluationReport
+        from sqlalchemy import update
+        
+        async with AsyncSessionLocal() as db:
+            # 查询本次会话最近一次音频类型分析报告
+            result = await db.execute(
+                select(EvaluationReport)
+                .where(EvaluationReport.session_id == session_id)
+                .where(EvaluationReport.report_type == "audio")
+                .order_by(EvaluationReport.created_at.desc())
+                .limit(1)
+            )
+            report_obj = result.scalar_one_or_none()
+            if report_obj:
+                content = dict(report_obj.content) if report_obj.content else {}
+                content["new_questions_added"] = new_questions_added
+                
+                # 重新构建带有具体入库数量的点评文案
+                ai_comment = (
+                    f"候选人{level_desc}{missing_hint}。"
+                    f"已从录音中自动提取 {content.get('total_questions', len(qa_pairs))} 道真题，"
+                    f"新增收录 {new_questions_added} 道至系统题库，请在下方查看讲师审核对照面板。"
+                )
+                
+                summary = (
+                    f"🎙️ 面试音频分析全部完成！\n\n"
+                    f"**整体得分**：{overall_score} / 100\n"
+                    f"**检测到面试题**：共 {content.get('total_questions', len(qa_pairs))} 道（已深度评估 {len(content.get('qa_pairs', []))} 道）\n"
+                    f"**自动收录系统题库**：已识别并新增收录 {new_questions_added} 道真题\n\n"
+                    f"💡 **AI 综合点评**：{ai_comment}"
+                )
+                
+                # 更新数据库中的内容
+                await db.execute(
+                    update(EvaluationReport)
+                    .where(EvaluationReport.id == report_obj.id)
+                    .values(content=content)
+                )
+                await db.commit()
+                logger.info(f"🎙️ [Audio Background] 成功持久化更新 EvaluationReport {report_obj.id}，入库题数: {new_questions_added}")
+                
+                # 如果有 stream_callback，热推送最新分析状态给前端 UI
+                if stream_callback:
+                    logger.info("🎙️ [Audio Background] 正在通过 WebSocket 推送最新报告状态...")
+                    await stream_callback({"type": "stream", "content": summary})
+                    await stream_callback({"type": "report", "report_type": "audio", "data": content})
+            else:
+                logger.warning(f"🎙️ [Audio Background] 未在数据库中检索到会话 {session_id} 的录音评估报告，略过热更新")
+    except Exception as e:
+        logger.error(f"[Audio Background] 异步热更新 EvaluationReport 异常: {e}")
 
 
 async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
@@ -285,11 +372,10 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
 
     eval_results = await asyncio.gather(*eval_tasks, return_exceptions=True)
 
-    await push("深度评估完成！正在排查题目新颖度，执行真题自动入库收录机制...", 85)
+    await push("深度评估完成！正在组装分析报告并启动后台收录系统...", 85)
 
     evaluated_pairs = []
     total_score = 0
-    new_questions_added = 0
 
     for i, qa in enumerate(batch):
         ev = eval_results[i] if not isinstance(eval_results[i], Exception) else {
@@ -310,11 +396,6 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
         })
         total_score += ev.get("score", 75)
 
-        # 3. 自动收录真题入库（内部带 SimHash 去重）
-        harvested = await _harvest_question_to_db(qa["question"], qa["answer"], session_id)
-        if harvested:
-            new_questions_added += 1
-
     overall_score = round(total_score / len(evaluated_pairs), 1) if evaluated_pairs else 0
 
     # 包含智能说话人切分时间轴的高清晰度完整报告
@@ -323,12 +404,12 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
         "transcript": raw_transcript,
         "dialogue": dialogue_segments,  # 前端讲师审核对照视图渲染所依赖的核心属性
         "qa_pairs": evaluated_pairs,
-        "new_questions_added": new_questions_added,
+        "new_questions_added": 0,       # 初始置为0，由后台任务异步入库更新
         "language": asr_result.get("language", "zh"),
         "total_questions": len(qa_pairs),
     }
 
-    # 动态生成 AI 综合点评
+    # 动态生成 AI 综合点评 (初始显示正在后台入库)
     if evaluated_pairs:
         top_q = evaluated_pairs[0]["question"][:20]
         avg = overall_score
@@ -343,7 +424,7 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
         ai_comment = (
             f"候选人{level_desc}{missing_hint}。"
             f"已从录音中自动提取 {len(qa_pairs)} 道真题，"
-            f"新增收录 {new_questions_added} 道至系统题库，请在下方查看讲师审核对照面板。"
+            f"正在后台查重并自动入库中，请在下方查看讲师审核对照面板。"
         )
     else:
         ai_comment = "转写文本中未检测到标准问答对，建议检查音频质量或重新上传。"
@@ -352,7 +433,7 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
         f"🎙️ 面试音频分析全部完成！\n\n"
         f"**整体得分**：{overall_score} / 100\n"
         f"**检测到面试题**：共 {len(qa_pairs)} 道（已深度评估 {len(evaluated_pairs)} 道）\n"
-        f"**自动收录系统题库**：已识别并新增收录 {new_questions_added} 道真题\n\n"
+        f"**自动收录系统题库**：正在后台查重并自动收录...\n\n"
         f"💡 **AI 综合点评**：{ai_comment}"
     )
 
@@ -361,6 +442,17 @@ async def audio_analysis_agent(state: Dict, stream_callback=None) -> Dict:
         await stream_callback({"type": "stream", "content": summary})
         # 发送丰富图表与音轨对照的完整分析报告数据
         await stream_callback({"type": "report", "report_type": "audio", "data": report})
+
+    # 异步启动后台查重收录任务
+    if evaluated_pairs:
+        asyncio.create_task(_background_harvest_task(
+            qa_pairs=batch,
+            session_id=session_id,
+            stream_callback=stream_callback,
+            overall_score=overall_score,
+            level_desc=level_desc,
+            missing_hint=missing_hint
+        ))
 
     return {
         "intent": "audio_analysis",

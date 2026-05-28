@@ -4,6 +4,7 @@ import { authApi } from '../api'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string>(localStorage.getItem('access_token') || '')
+  const refreshToken = ref<string>(localStorage.getItem('refresh_token') || '')
   const user = ref<any>(null)
   const loading = ref(false)
 
@@ -12,8 +13,9 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await authApi.login({ username, password })
       token.value = res.access_token
+      refreshToken.value = res.refresh_token || ''
       localStorage.setItem('access_token', res.access_token)
-      // Cache is_admin immediately from login response
+      if (res.refresh_token) localStorage.setItem('refresh_token', res.refresh_token)
       user.value = { username: res.username, user_id: res.user_id, is_admin: res.is_admin }
       await fetchMe()
       return res
@@ -33,11 +35,13 @@ export const useAuthStore = defineStore('auth', () => {
 
   function logout() {
     token.value = ''
+    refreshToken.value = ''
     user.value = null
     localStorage.removeItem('access_token')
+    localStorage.removeItem('refresh_token')
   }
 
-  return { token, user, loading, login, logout, fetchMe }
+  return { token, refreshToken, user, loading, login, logout, fetchMe }
 })
 
 export const useChatStore = defineStore('chat', () => {

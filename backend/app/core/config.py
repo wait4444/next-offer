@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     app_env: str = "development"
     debug: bool = True
     secret_key: str = "change-me-in-production"
-    access_token_expire_minutes: int = 60
+    access_token_expire_minutes: int = 1440  # 24小时
     refresh_token_expire_days: int = 7
 
     # 数据库

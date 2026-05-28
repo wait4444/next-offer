@@ -125,16 +125,42 @@ async def get_messages(
         .order_by(Message.created_at)
     )
     messages = result.scalars().all()
-    return [
-        {
+
+    # 查询当前会话下的所有文件
+    from app.models.models import File
+    result_files = await db.execute(
+        select(File).where(File.session_id == session_id)
+    )
+    files = result_files.scalars().all()
+    files_map = {
+        f.id: {
+            "id": f.id,
+            "filename": f.filename,
+            "file_type": f.file_type,
+            "file_size": f.file_size,
+            "created_at": f.created_at.isoformat() if f.created_at else None,
+        }
+        for f in files
+    }
+
+    messages_with_files = []
+    for m in messages:
+        meta = m.metadata_ or {}
+        msg_file_ids = meta.get("file_ids", [])
+        msg_files = []
+        for fid in msg_file_ids:
+            if fid in files_map:
+                msg_files.append(files_map[fid])
+        messages_with_files.append({
             "id": m.id,
             "role": m.role,
             "content": m.content,
             "agent_type": m.agent_type,
             "created_at": m.created_at.isoformat(),
-        }
-        for m in messages
-    ]
+            "files": msg_files
+        })
+
+    return messages_with_files
 
 
 @router.delete("/{session_id}", summary="删除会话")

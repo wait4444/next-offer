@@ -46,12 +46,7 @@ def _simhash(text: str, bits: int = 64) -> int:
 
 def _hamming_distance(h1: int, h2: int) -> int:
     """计算汉明距离"""
-    xor = h1 ^ h2
-    distance = 0
-    while xor:
-        distance += xor & 1
-        xor >>= 1
-    return distance
+    return ((h1 ^ h2) & 0xffffffffffffffff).bit_count()
 
 
 def _similarity(h1: int, h2: int, bits: int = 64) -> float:

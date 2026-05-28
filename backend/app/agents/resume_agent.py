@@ -81,7 +81,7 @@ def _rule_score(raw_text: str, sections: Dict[str, str]) -> Dict:
     scores["format"] = {"score": min(format_score, 100), "weight": 0.15}
 
     # 计算加权总分
-    total = sum(v["score"] * v["weight"] for v in scores.values())
+    total = sum(float(v["score"] or 0) * v["weight"] for v in scores.values())
     issues = {}
     for dim, data in scores.items():
         issues[dim] = {"score": data["score"], "issues": _get_issues(dim, data["score"])}
@@ -89,7 +89,8 @@ def _rule_score(raw_text: str, sections: Dict[str, str]) -> Dict:
     return {"dimensions": issues, "rule_total": round(total, 1)}
 
 
-def _get_issues(dim: str, score: int) -> list:
+def _get_issues(dim: str, score) -> list:
+    score = float(score or 0)
     if score >= 80:
         return []
     issue_map = {
@@ -102,7 +103,8 @@ def _get_issues(dim: str, score: int) -> list:
     return issue_map.get(dim, [])
 
 
-def _get_grade(score: float) -> str:
+def _get_grade(score) -> str:
+    score = float(score or 0)
     if score >= 90: return "A+"
     if score >= 85: return "A"
     if score >= 80: return "B+"
@@ -115,18 +117,20 @@ def _get_grade(score: float) -> str:
 # ===== LLM 深度分析 =====
 async def _llm_analyze(raw_text: str) -> Dict:
     """调用 LLM 对简历进行深度分析"""
-    prompt = f"""你是一位专业的HR和职业规划师。请对以下简历文本进行深度分析。
+    prompt = f"""你是一位资深的大厂HR总监和技术面试官。请对以下简历进行深度专业分析，给出有洞察力的评价。
 
-简历内容（前2000字）：
-{raw_text[:2000]}
+简历内容（前2500字）：
+{raw_text[:2500]}
 
 请以JSON格式输出分析结果：
 {{
-  "highlights": ["亮点1", "亮点2"],
-  "suggestions": ["改进建议1", "改进建议2", "改进建议3"],
-  "llm_comment": "整体评价（100字以内）",
-  "target_positions": ["推荐岗位1", "推荐岗位2"],
-  "risk_points": ["风险点1"]
+  "highlights": ["至少3个具体亮点，每个描述要包含具体的技术/项目细节和为什么这是亮点"],
+  "suggestions": ["至少4条具体、可操作的改进建议，每条说明问题是什么、为什么重要、怎么改"],
+  "llm_comment": "整体深度点评（150-250字），从HR视角评价简历的整体竞争力、市场定位、最大短板",
+  "target_positions": ["推荐岗位1（含级别如初级/高级）", "推荐岗位2"],
+  "risk_points": ["风险点1：可能被面试官挑战的薄弱环节"],
+  "keyword_optimization": ["建议补充的关键词1", "建议补充的关键词2"],
+  "salary_reference": "基于该简历水平的市场薪资参考范围（如适用）"
 }}"""
 
     try:
@@ -156,11 +160,12 @@ async def resume_eval_agent(
     简历评估 Agent 主函数
     Returns: 结构化评估报告
     """
+    resume_ctx = state.get("resume_context")  # 简历档案自动注入的上下文
     files = state.get("files", [])
     resume_file = next((f for f in files if "resume" in f.get("type", "") or
                         any(f["filename"].endswith(ext) for ext in [".pdf", ".docx", ".doc"])), None)
 
-    if not resume_file:
+    if not resume_file and not resume_ctx:
         return {
             "intent": "resume_eval",
             "final_response": "请上传您的简历文件（支持 PDF / DOCX 格式），我将为您进行全面评估。",
@@ -171,19 +176,25 @@ async def resume_eval_agent(
         if stream_callback:
             await stream_callback({"type": "step", "agent": "resume_eval", "message": msg, "progress": progress})
 
-    await push("正在读取简历文件...", 10)
-
-    # 1. 读取并解析简历
-    try:
-        file_data = file_service.get_file(resume_file["path"])
-        parse_result = resume_parser.parse(file_data, resume_file["filename"])
-        if not parse_result["parse_success"]:
-            return {"final_response": f"简历解析失败：{parse_result['error']}", "agent_output": {}}
-    except Exception as e:
-        return {"final_response": f"文件读取失败：{e}", "agent_output": {}}
-
-    raw_text = parse_result["raw_text"]
-    sections = parse_result["sections"]
+    # 优先从档案上下文直接获取简历文本（无需重复读取文件）
+    contact_info = {}
+    if resume_ctx and resume_ctx.get("raw_text"):
+        raw_text = resume_ctx["raw_text"]
+        sections = resume_ctx.get("sections", {})
+        await push("已从档案加载简历内容，正在分析...", 15)
+        logger.info(f"从简历档案上下文加载: {resume_ctx.get('title', '')} ({len(raw_text)} 字符)")
+    else:
+        await push("正在读取简历文件...", 10)
+        try:
+            file_data = file_service.get_file(resume_file["path"])
+            parse_result = resume_parser.parse(file_data, resume_file["filename"])
+            if not parse_result["parse_success"]:
+                return {"final_response": f"简历解析失败：{parse_result['error']}", "agent_output": {}}
+        except Exception as e:
+            return {"final_response": f"文件读取失败：{e}", "agent_output": {}}
+        raw_text = parse_result["raw_text"]
+        sections = parse_result["sections"]
+        contact_info = parse_result.get("contact_info", {})
 
     await push("正在运行规则评分引擎...", 30)
 
@@ -204,9 +215,9 @@ async def resume_eval_agent(
 
     # 3. 聚合最终报告
     # LLM分析分 = 规则分×0.6 + LLM调整×0.4（这里用规则分代替，后续可精调）
-    rule_total = rule_result["rule_total"]
+    rule_total = float(rule_result["rule_total"] or 0)
     # 违禁词扣分
-    penalty = min(forbidden_result["total_count"] * 1.5, 15)
+    penalty = min(float(forbidden_result["total_count"] or 0) * 1.5, 15)
     final_score = max(rule_total - penalty, 0)
     grade = _get_grade(final_score)
 
@@ -222,31 +233,91 @@ async def resume_eval_agent(
         "risk_points": llm_result.get("risk_points", []),
         "target_positions": llm_result.get("target_positions", []),
         "llm_comment": llm_result.get("llm_comment", ""),
-        "contact_info": parse_result.get("contact_info", {})
+        "contact_info": contact_info
     }
 
     # 4. 生成可读性好的摘要文本（流式推送）
-    summary = f"""简历评估完成！
+    # 维度中文映射
+    dim_names_map = {
+        "basic_info": "基本信息", "work_experience": "工作经历",
+        "skills": "技能描述", "projects": "项目经历", "format": "格式规范"
+    }
 
-综合评分：{report['overall_score']} / 100  ({grade})
-查重率：{dup_result['duplicate_rate']}  风险等级：{dup_result['warning_level']}
-违禁词：共检测到 {forbidden_result['total_count']} 处
+    # 按分数排序维度
+    sorted_dims = sorted(rule_result["dimensions"].items(), key=lambda x: float(x[1]["score"] or 0), reverse=True)
+    dim_lines = []
+    for dim, data in sorted_dims:
+        dname = dim_names_map.get(dim, dim)
+        score = float(data["score"] or 0)
+        bar = "█" * int(score / 10) + "░" * (10 - int(score / 10))
+        dim_lines.append(f"  {dname}：{bar} {int(score)}分")
 
-AI点评：{llm_result.get('llm_comment', '')}
+    # 薄弱维度详细改进建议
+    weak_dims = [(dim, data) for dim, data in rule_result["dimensions"].items() if float(data["score"] or 0) < 70]
+    improve_section = ""
+    if weak_dims:
+        dim_specific_advice = {
+            "basic_info": "建议补充完整的联系方式（邮箱、手机）并添加 GitHub/LinkedIn/个人博客链接，增加可信度和专业度。",
+            "work_experience": "建议使用 STAR 法则重构每段经历：用「在XX背景下，负责XX任务，采取XX行动，取得XX量化成果」的格式。每个要点都要有可衡量的数字。",
+            "skills": "建议按「精通/熟练/了解」三层分级列出技能，技术栈名称要与招聘 JD 中的关键词对齐（便于 ATS 系统筛选）。",
+            "projects": "建议用「一句话概括项目价值 + 技术方案亮点 + 个人贡献 + 业务/技术成果」的四段式结构描述每个项目。",
+            "format": "建议将简历控制在1-2页，使用清晰的小标题分隔各部分，字体统一、留白适当，导出为PDF格式投递。",
+        }
+        improve_section = "\n\n📌 **重点改进方向**：\n"
+        for dim, data in weak_dims:
+            dname = dim_names_map.get(dim, dim)
+            advice = dim_specific_advice.get(dim, "")
+            improve_section += f"\n**{dname}**（当前 {data['score']} 分）：{advice}"
 
-主要亮点：
-""" + "\n".join(f"• {h}" for h in report["highlights"]) + "\n\n改进建议：\n" + "\n".join(f"• {s}" for s in report["suggestions"][:3])
+    # 违禁词详情
+    forbidden_detail = ""
+    if int(forbidden_result.get("total_count", 0) or 0) > 0:
+        by_cat = forbidden_result.get("by_category", {})
+        cat_names = {"watery": "空洞词汇", "exaggerated": "夸张词汇", "vague": "模糊词汇", "sensitive": "敏感词汇"}
+        forbidden_detail = "\n\n⚠️ **检测到的待优化词汇**：\n"
+        for cat, words in by_cat.items():
+            if words:
+                cname = cat_names.get(cat, cat)
+                forbidden_detail += f"  - {cname}：{'、'.join(words[:5])}\n"
+        forbidden_detail += f"  这些词汇会降低简历的专业度和可信度，建议替换为具体的、可量化的描述。"
 
-    # 检测薄弱维度，附加改进引导
-    weak_dims = [dim for dim, data in rule_result["dimensions"].items() if data["score"] < 70]
+    # 查重详情
+    dup_section = ""
+    dup_similarity = float(dup_result.get("max_similarity", 0) or 0) * 100
+    if dup_similarity > 5:
+        dup_section = f"\n\n🔍 **查重分析**：简历内容与模板库的相似度为 {dup_result['duplicate_rate']}。"
+        if dup_result.get("matched_template"):
+            dup_section += f" 发现与「{dup_result['matched_template']}」模板有较高重叠，建议使用更个性化的表达方式。"
+
+    summary = f"""## 📊 简历深度诊断报告
+
+**综合评分**：{report['overall_score']} / 100  （等级：{grade}）
+{dup_section}
+
+**五维评分详情**：
+{"".join(dim_lines)}
+
+**核心亮点**：
+""" + "\n".join(f"  ✅ {h}" for h in report["highlights"]) + f"""
+
+**改进建议**：
+""" + "\n".join(f"  📝 {s}" for s in report["suggestions"]) + f"""
+
+**AI深度点评**：{llm_result.get('llm_comment', '')}
+{improve_section}{forbidden_detail}
+
+"""
+    if report.get("target_positions"):
+        summary += "\n🎯 **推荐关注岗位方向**：" + "、".join(report["target_positions"])
+
+    if report.get("risk_points"):
+        summary += "\n\n🚨 **风险预警**：\n" + "\n".join(f"  ⚡ {r}" for r in report["risk_points"])
+
+    # 附加改进引导
     improve_hint = ""
     if weak_dims:
-        dim_names_map = {
-            "basic_info": "基本信息", "work_experience": "工作经历",
-            "skills": "技能描述", "projects": "项目经历", "format": "格式规范"
-        }
-        dim_names = [dim_names_map.get(d, d) for d in weak_dims]
-        improve_hint = f"\n\n💡 发现您在 **{'、'.join(dim_names)}** 方面还有提升空间。输入「**改进简历**」我可以逐项帮您补充细节，生成优化版本。"
+        dim_names = [dim_names_map.get(d, d) for d, _ in weak_dims]
+        improve_hint = f"\n\n---\n💡 发现您在 **{'、'.join(dim_names)}** 方面还有提升空间。\n输入「**改进简历**」我可以逐项帮您补充细节，生成优化版本。"
 
     if stream_callback:
         # 快速推送摘要

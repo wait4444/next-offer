@@ -1,5 +1,6 @@
 import os
 import subprocess
+import threading
 from typing import Optional
 from faster_whisper import WhisperModel
 from openai import OpenAI
@@ -13,6 +14,7 @@ class AudioService:
     _model = None
     _openai_client = None
     _siliconflow_client = None
+    _lock = threading.Lock()
 
     def __new__(cls):
         if cls._instance is None:
@@ -42,19 +44,30 @@ class AudioService:
 
     def _init_model(self):
         if self._model is None:
-            model_size = settings.whisper_model_size
-            logger.info(f"加载本地模型: {model_size}")
-            self._model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            with self._lock:
+                if self._model is None:
+                    model_size = settings.whisper_model_size
+                    logger.info(f"加载本地模型: {model_size}")
+                    self._model = WhisperModel(model_size, device="cpu", compute_type="int8")
         return self._model
 
     async def transcribe(self, file_path: str) -> dict:
         """返回 {"text": str, "rms_db": float}"""
+        if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+            logger.warning(f"音频文件不存在或为空: {file_path}")
+            return {"text": "", "rms_db": -100.0}
+
         provider = settings.asr_provider
         logger.info(f"ASR 任务开始, Provider: {provider}")
 
         # 先检测音频能量
         rms_db = await run_in_threadpool(self._detect_silence, file_path)
         logger.info(f"音频 RMS 能量: {rms_db:.1f} dB")
+
+        # 静音/无有效语音短路快速返回：如果是静音（RMS < -35dB），立即返回空文本，免去任何 API 或本地加载开销！
+        if rms_db < -35.0:
+            logger.warning(f"音频能量过低 ({rms_db:.1f} dB)，判定为静音/无有效语音")
+            return {"text": "", "rms_db": rms_db}
 
         if provider == "siliconflow":
             if not settings.siliconflow_api_key:
@@ -87,9 +100,10 @@ class AudioService:
                 subprocess.run(cmd, check=True, capture_output=True)
 
                 vol_cmd = [ffmpeg_exe, "-i", wav_path, "-af", "volumedetect", "-f", "null", "-"]
-                vol_proc = subprocess.run(vol_cmd, capture_output=True, text=True)
-                if "max_volume:" in vol_proc.stderr:
-                    vol_info = [line for line in vol_proc.stderr.split("\n") if "max_volume:" in line]
+                vol_proc = subprocess.run(vol_cmd, capture_output=True)
+                stderr_str = vol_proc.stderr.decode("utf-8", errors="ignore") if vol_proc.stderr else ""
+                if "max_volume:" in stderr_str:
+                    vol_info = [line for line in stderr_str.split("\n") if "max_volume:" in line]
                     logger.info(f"修复后音量检测: {vol_info[0].strip() if vol_info else '未知'}")
 
                 return os.path.getsize(wav_path)
@@ -197,8 +211,9 @@ class AudioService:
             try:
                 ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                 cmd = [ffmpeg_exe, "-i", file_path, "-af", "volumedetect", "-f", "null", "-"]
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                for line in proc.stderr.split("\n"):
+                proc = subprocess.run(cmd, capture_output=True)
+                stderr_str = proc.stderr.decode("utf-8", errors="ignore") if proc.stderr else ""
+                for line in stderr_str.split("\n"):
                     if "mean_volume:" in line:
                         return float(line.split("mean_volume:")[1].strip().split()[0])
             except Exception:

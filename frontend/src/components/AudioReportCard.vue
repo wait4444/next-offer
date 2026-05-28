@@ -179,7 +179,7 @@ function jumpToTime(timeLabel: string) {
 .section-title {
   font-size: 12px;
   font-weight: 600;
-  color: rgba(255,255,255,0.35);
+  color: rgba(255,255,255,0.55);
   margin-bottom: 12px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
@@ -247,7 +247,7 @@ function jumpToTime(timeLabel: string) {
   display: flex;
   justify-content: space-between;
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.4);
+  color: rgba(255, 255, 255, 0.55);
   margin-bottom: 2px;
 }
 
@@ -346,7 +346,7 @@ function jumpToTime(timeLabel: string) {
 .detail-label {
   font-size: 11px;
   font-weight: 700;
-  color: rgba(255,255,255,0.28);
+  color: rgba(255,255,255,0.5);
   margin: 12px 0 4px;
 }
 .detail-label.warning { color: #f87171; }

@@ -28,6 +28,9 @@ export const sessionApi = {
     http.patch<any, any>(`/api/v1/sessions/${sessionId}`, data),
 
   stats: () => http.get<any, { total_sessions: number; total_messages: number; active_days: number }>('/api/v1/sessions/stats'),
+  
+  suggestScenarios: (skill: string, level: string, webSearch: boolean) =>
+    http.post<any, { scenarios: string[] }>('/api/v1/chat/suggest-scenarios', { skill, level, web_search: webSearch }),
 }
 
 // ========== File API ==========
@@ -44,6 +47,8 @@ export const fileApi = {
       },
     })
   },
+
+  getUrl: (fileId: string) => http.get<any, { url: string }>(`/api/v1/files/${fileId}/url`),
 }
 
 // ========== Resume Portfolio API ==========
@@ -71,6 +76,11 @@ export const resumeApi = {
     })
   },
 
+  getContent: (id: string) => http.get<any, any>(`/api/v1/resumes/${id}/content`),
+
+  updateContent: (id: string, data: { raw_text?: string; sections?: Record<string, string> }) =>
+    http.patch<any, any>(`/api/v1/resumes/${id}/content`, data),
+
   delete: (id: string) => http.delete(`/api/v1/resumes/${id}`),
 }
 
@@ -87,8 +97,35 @@ export const adminApi = {
   deleteUser: (id: string) => http.delete(`/api/v1/admin/users/${id}`),
   llmProviders: () => http.get<any, any[]>('/api/v1/admin/llm-providers'),
   updateProvider: (id: string, data: any) => http.patch<any, any>(`/api/v1/admin/llm-providers/${id}`, data),
-  reports: (page = 1, type?: string) =>
-    http.get<any, any>(`/api/v1/admin/reports?page=${page}${type ? `&report_type=${type}` : ''}`),
+  reports: (params?: {
+    page?: number; page_size?: number; report_type?: string; user_id?: string;
+    score_min?: number; score_max?: number; is_flagged?: boolean;
+    keyword?: string; date_from?: string; date_to?: string;
+  }) => {
+    const query = new URLSearchParams()
+    if (params?.page) query.set('page', String(params.page))
+    if (params?.page_size) query.set('page_size', String(params.page_size))
+    if (params?.report_type) query.set('report_type', params.report_type)
+    if (params?.user_id) query.set('user_id', params.user_id)
+    if (params?.score_min !== undefined) query.set('score_min', String(params.score_min))
+    if (params?.score_max !== undefined) query.set('score_max', String(params.score_max))
+    if (params?.is_flagged !== undefined) query.set('is_flagged', String(params.is_flagged))
+    if (params?.keyword) query.set('keyword', params.keyword)
+    if (params?.date_from) query.set('date_from', params.date_from)
+    if (params?.date_to) query.set('date_to', params.date_to)
+    const qs = query.toString()
+    return http.get<any, any>(`/api/v1/admin/reports${qs ? '?' + qs : ''}`)
+  },
+  reportDetail: (id: string) => http.get<any, any>(`/api/v1/admin/reports/${id}`),
+  reportAnalytics: () => http.get<any, any>('/api/v1/admin/reports/analytics'),
+  annotateReport: (id: string, data: { admin_notes?: string; is_flagged?: boolean; flagged_reason?: string }) =>
+    http.patch<any, any>(`/api/v1/admin/reports/${id}/annotate`, data),
+  deleteReport: (id: string) => http.delete(`/api/v1/admin/reports/${id}`),
+  batchReports: (action: string, reportIds: string[]) =>
+    http.post<any, any>(`/api/v1/admin/reports/batch?action=${action}`, reportIds),
+  sessionDetail: (sessionId: string) => http.get<any, any>(`/api/v1/admin/sessions/${sessionId}/detail`),
+  userReports: (userId: string, page = 1) =>
+    http.get<any, any>(`/api/v1/admin/users/${userId}/reports?page=${page}`),
   // 题库管理
   questions: (page = 1, params?: { category?: string; sub_category?: string; difficulty?: number; search?: string }) => {
     let url = `/api/v1/admin/questions?page=${page}`

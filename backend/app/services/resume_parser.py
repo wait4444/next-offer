@@ -80,16 +80,43 @@ class ResumeParser:
         current_lines = []
 
         for line in lines:
-            line_lower = line.lower().strip()
+            line_clean = line.strip()
+            # 1. 格式清洗：移除行首的 Markdown 符号、列表符号及数字编号和中文顿号等
+            line_clean = re.sub(r'^[#\s\-*•●■+>\d+\.\s、:]+', '', line_clean).strip()
+            line_lower = line_clean.lower()
+            
             matched = False
-            for section, keywords in section_keywords.items():
-                if any(kw in line_lower for kw in keywords):
-                    if current_lines:
-                        sections[current_section] = "\n".join(current_lines)
-                    current_section = section
-                    current_lines = []
-                    matched = True
-                    break
+            # 2. 长度过滤：章节标题通常非常短，清理后的字符数限制在 [1, 25] 内
+            if line_lower and len(line_lower) <= 25:
+                # 3. 逐个识别关键字
+                for section, keywords in section_keywords.items():
+                    for kw in keywords:
+                        # 4. 判断是否为关键字匹配
+                        # 英文使用独立的单词边界判定，中文使用 substring
+                        is_match = False
+                        if re.search(r'[\u4e00-\u9fa5]', kw):
+                            # 中文匹配：kw 在 line_lower 中
+                            is_match = (kw in line_lower)
+                        else:
+                            # 英文匹配：使用单词边界避免 substring 误分割
+                            is_match = bool(re.search(r'\b' + re.escape(kw) + r'\b', line_lower))
+
+                        if is_match:
+                            # 5. 动词短语拦截过滤：若是长于 12 字符的行且包含常见的动作性动词或描述性字眼，则拦截（它极可能是描述句而非标题）
+                            if len(line_lower) > 12:
+                                if any(line_lower.startswith(verb) for verb in ["负责", "使用", "采用", "基于", "熟练", "精通"]):
+                                    continue
+                            
+                            # 成功匹配章节标题
+                            if current_lines:
+                                sections[current_section] = "\n".join(current_lines)
+                            current_section = section
+                            current_lines = []
+                            matched = True
+                            break
+                    if matched:
+                        break
+            
             if not matched:
                 current_lines.append(line)
 

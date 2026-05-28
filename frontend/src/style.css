@@ -19,16 +19,16 @@
   --bg-active: rgba(99,102,241,0.12);
 
   /* Borders */
-  --border-subtle: rgba(255,255,255,0.06);
-  --border-default: rgba(255,255,255,0.10);
-  --border-strong: rgba(255,255,255,0.15);
-  --border-brand: rgba(99,102,241,0.35);
+  --border-subtle: rgba(255,255,255,0.08);
+  --border-default: rgba(255,255,255,0.14);
+  --border-strong: rgba(255,255,255,0.20);
+  --border-brand: rgba(99,102,241,0.40);
 
   /* Text */
   --text-primary: #f1f5f9;
-  --text-secondary: rgba(255,255,255,0.65);
-  --text-muted: rgba(255,255,255,0.38);
-  --text-brand: #a5b4fc;
+  --text-secondary: rgba(255,255,255,0.75);
+  --text-muted: rgba(255,255,255,0.55);
+  --text-brand: #b8c4ff;
 
   /* Gradients */
   --gradient-brand: linear-gradient(135deg, #6366f1, #8b5cf6);
@@ -219,9 +219,9 @@ html, body, #app {
 /* ═══════════════════════ ANTD DARK OVERRIDES ═══════════════════════ */
 .ant-tag { border-radius: 6px; }
 .ant-tag:not(.ant-tag-has-color) {
-  background: rgba(255, 255, 255, 0.08) !important;
-  color: rgba(255, 255, 255, 0.85) !important;
-  border-color: rgba(255, 255, 255, 0.15) !important;
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: rgba(255, 255, 255, 0.9) !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
 }
 .ant-popover-inner {
   background: #1a1a2e !important;
@@ -319,7 +319,13 @@ html, body, #app {
 }
 
 .ant-select-selection-placeholder {
-  color: rgba(255, 255, 255, 0.4) !important;
+  color: rgba(255, 255, 255, 0.55) !important;
+}
+
+/* Global placeholder contrast fix */
+input::placeholder,
+textarea::placeholder {
+  color: rgba(255, 255, 255, 0.5) !important;
 }
 
 .ant-select-dropdown {

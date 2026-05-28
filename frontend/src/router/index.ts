@@ -47,14 +47,31 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach((to, _from, next) => {
+router.beforeEach(async (to, _from, next) => {
   const auth = useAuthStore()
-  if (to.meta.requiresAuth && !auth.token) {
-    next('/login')
-  } else if (to.meta.requiresAdmin && !auth.user?.is_admin) {
-    next('/')
+  if (to.meta.requiresAuth) {
+    if (!auth.token) {
+      next('/login')
+      return
+    }
+    // 验证 token 有效性（仅在 user 未加载时）
+    if (!auth.user) {
+      try {
+        await auth.fetchMe()
+      } catch {
+        // fetchMe 失败会自动 logout
+      }
+      if (!auth.token) {
+        next('/login')
+        return
+      }
+    }
+    if (to.meta.requiresAdmin && !auth.user?.is_admin) {
+      next('/')
+      return
+    }
+    next()
   } else if (to.meta.guest && auth.token) {
-    // Admin goes to /admin, user to /
     next(auth.user?.is_admin ? '/admin' : '/')
   } else {
     next()

@@ -181,6 +181,60 @@ async def get_resume(
     }
 
 
+class ResumeContentUpdate(BaseModel):
+    raw_text: Optional[str] = None
+    sections: Optional[dict] = None
+
+@router.get("/{resume_id}/content", summary="获取简历完整内容（用于查看和编辑）")
+async def get_resume_content(
+    resume_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(Resume).where(Resume.id == resume_id, Resume.user_id == user_id)
+    )
+    resume = result.scalar_one_or_none()
+    if not resume:
+        raise HTTPException(404, "档案不存在")
+    return {
+        "id": resume.id,
+        "title": resume.title,
+        "raw_text": resume.raw_text or "",
+        "sections": resume.sections or {},
+        "score": float(resume.score) if resume.score else None,
+        "grade": resume.grade,
+    }
+
+
+@router.patch("/{resume_id}/content", summary="在线编辑简历文本内容")
+async def update_resume_content(
+    resume_id: str,
+    req: ResumeContentUpdate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(Resume).where(Resume.id == resume_id, Resume.user_id == user_id)
+    )
+    resume = result.scalar_one_or_none()
+    if not resume:
+        raise HTTPException(404, "档案不存在")
+
+    if req.raw_text is not None:
+        resume.raw_text = req.raw_text
+        # 重新解析 sections
+        resume.sections = resume_parser._split_sections(req.raw_text)
+    elif req.sections is not None:
+        resume.sections = req.sections
+
+    await db.commit()
+    await db.refresh(resume)
+
+    logger.info(f"简历内容已更新: {resume.title}")
+    return {"message": "简历内容已更新", "id": resume.id}
+
+
 @router.post("/{resume_id}/sessions", summary="在档案下创建新对话")
 async def create_portfolio_session(
     resume_id: str,

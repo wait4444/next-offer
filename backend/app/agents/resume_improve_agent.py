@@ -50,9 +50,10 @@ DIM_QUESTIONS = {
 }
 
 
-async def _load_report(session_id: str) -> Optional[Dict]:
-    """加载最近的评估报告作为上下文（替代重新读取完整简历）"""
+async def _load_report(session_id: str, resume_id: str = None) -> Optional[Dict]:
+    """加载最近的评估报告作为上下文（如当前会话无报告，则从同档案的其他会话查找）"""
     async with AsyncSessionLocal() as db:
+        # 1. 先查当前会话
         res = await db.execute(
             select(EvaluationReport)
             .where(EvaluationReport.session_id == session_id)
@@ -62,6 +63,28 @@ async def _load_report(session_id: str) -> Optional[Dict]:
         report = res.scalar_one_or_none()
         if report:
             return report.content if isinstance(report.content, dict) else json.loads(report.content)
+
+    # 2. 如果当前会话没有，且有 resume_id，查找同档案下其他会话的报告
+    if resume_id:
+        async with AsyncSessionLocal() as db:
+            from app.models.models import Session as SessionModel
+            sibling_res = await db.execute(
+                select(SessionModel.id)
+                .where(SessionModel.resume_id == resume_id, SessionModel.id != session_id)
+            )
+            sibling_ids = [row[0] for row in sibling_res.all()]
+            if sibling_ids:
+                res = await db.execute(
+                    select(EvaluationReport)
+                    .where(EvaluationReport.session_id.in_(sibling_ids))
+                    .order_by(desc(EvaluationReport.created_at))
+                    .limit(1)
+                )
+                report = res.scalar_one_or_none()
+                if report:
+                    logger.info(f"从档案兄弟会话 {report.session_id} 找到评估报告")
+                    return report.content if isinstance(report.content, dict) else json.loads(report.content)
+
     return None
 
 
@@ -79,17 +102,17 @@ async def _load_conversation_history(session_id: str, limit: int = 15) -> list:
     return messages
 
 
-def _find_weak_dimensions(report: Dict) -> list:
-    """从评估报告中找出薄弱维度（分数 < 70）"""
+def _find_weak_dimensions(report: Dict, threshold: int = 85) -> list:
+    """从评估报告中找出可改进维度（分数 < threshold）"""
     weak = []
     dimensions = report.get("dimensions", {})
     for dim_key, dim_data in dimensions.items():
-        score = dim_data.get("score", 100)
-        if score < 70:
+        score = float(dim_data.get("score", 100) or 100)
+        if score < threshold:
             weak.append({
                 "key": dim_key,
                 "name": DIM_NAMES.get(dim_key, dim_key),
-                "score": score,
+                "score": int(score),
                 "issues": dim_data.get("issues", []),
             })
     # 按分数升序排列（最弱的在前）
@@ -190,33 +213,56 @@ async def resume_improve_agent(
     messages = state.get("messages", [])
     last_user_msg = messages[-1].content if messages else ""
     user_id = state.get("user_id", "")
+    resume_ctx = state.get("resume_context")  # 简历档案自动注入的上下文
+    resume_id = resume_ctx.get("resume_id") if resume_ctx else None
 
     if not session_id:
         return {"final_response": "会话ID缺失，无法进行改进。", "agent_output": {}}
 
-    # 1. 加载评估报告
-    report = await _load_report(session_id)
+    async def push(msg_type: str, data: Dict):
+        if stream_callback:
+            await stream_callback({"type": msg_type, **data})
+
+    # 1. 加载评估报告（支持跨会话查找）
+    report = await _load_report(session_id, resume_id)
     if not report:
+        # 如果没有评估报告但简历已存在，建议先评估
+        if resume_ctx and resume_ctx.get("raw_text"):
+            return {
+                "final_response": "已检测到您的简历档案，但尚未进行过评估。请先输入「评估简历」进行深度分析，之后我可以根据评估结果帮您针对性改进薄弱环节。",
+                "agent_output": {"mode": "idle"},
+            }
         return {
-            "final_response": "请先完成简历评估，我才能根据评估结果帮您针对性改进。上传简历并输入'评估简历'开始。",
+            "final_response": "请先完成简历评估，我才能根据评估结果帮您针对性改进。上传简历并输入「评估简历」开始。",
             "agent_output": {},
         }
 
-    # 2. 找出薄弱维度
+    # 2. 找出可改进维度（阈值 85，确保总有提升空间）
     weak_dims = _find_weak_dimensions(report)
     if not weak_dims:
+        # 所有维度都 >= 85，直接基于简历生成优化版本
+        await push("agent_start", {"agent": "resume_improve", "message": "您的简历整体优秀，正在生成精修版本..."})
+        raw_text = resume_ctx.get("raw_text", "") if resume_ctx else ""
+        improved_content = await _build_improved_sections(report, [{"dimension": "overall", "dimension_name": "整体优化", "answer": raw_text[:1000]}])
+        await push("stream", {"content": improved_content})
+
+        pdf_hint = "\n\n---\n\n✅ **简历精修完成！**\n\n"
+        pdf_hint += "您可以输入「导出 PDF」选择排版风格后下载专业简历。\n"
+        await push("stream", {"content": pdf_hint})
+        await push("improve_complete", {"improved_resume": improved_content, "answers_count": 0})
+
         return {
-            "final_response": "恭喜！您的简历各项指标评分都在70分以上，整体表现优秀。如需针对特定方向优化，请告诉我具体想提升哪个方面。",
-            "agent_output": {"improved": False},
+            "final_response": improved_content + pdf_hint,
+            "agent_output": {
+                "mode": "improve_complete",
+                "improved_resume": improved_content,
+                "answers": [],
+            },
         }
 
     # 3. 加载对话历史，判断当前轮次
     history = await _load_conversation_history(session_id)
     rounds = _count_improve_rounds(history)
-
-    async def push(msg_type: str, data: Dict):
-        if stream_callback:
-            await stream_callback({"type": msg_type, **data})
 
     # 4. 判断用户意图
     is_start = any(k in last_user_msg for k in ["改进", "完善", "补充", "优化简历", "改进简历", "提升", "润色"])
@@ -275,13 +321,21 @@ async def resume_improve_agent(
             await push("agent_start", {"agent": "resume_improve", "message": "正在生成改进简历..."})
             improved_content = await _build_improved_sections(report, answers)
             await push("stream", {"content": improved_content})
+
+            # 提供 PDF 导出提示
+            pdf_hint = "\n\n---\n\n✅ **简历改进完成！**\n\n"
+            pdf_hint += "您可以：\n"
+            pdf_hint += "- 输入「导出 PDF」或在档案下创建「📄 简历排版导出」子会话，选择排版风格后下载专业 PDF\n"
+            pdf_hint += "- 输入「继续优化」对其他方面进一步改进\n"
+            await push("stream", {"content": pdf_hint})
+
             await push("improve_complete", {
                 "improved_resume": improved_content,
                 "answers_count": len(answers),
             })
 
             return {
-                "final_response": improved_content,
+                "final_response": improved_content + pdf_hint,
                 "agent_output": {
                     "mode": "improve_complete",
                     "improved_resume": improved_content,
